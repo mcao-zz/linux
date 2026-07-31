@@ -3703,10 +3703,24 @@ out:
 static int ibmvnic_change_mtu(struct net_device *netdev, int new_mtu)
 {
 	struct ibmvnic_adapter *adapter = netdev_priv(netdev);
+	u64 new_mtu_with_hdr = new_mtu + ETH_HLEN;
+	int rc;
 
-	adapter->desired.mtu = new_mtu + ETH_HLEN;
+	adapter->desired.mtu = new_mtu_with_hdr;
 
-	return wait_for_reset(adapter);
+	rc = wait_for_reset(adapter);
+	if (rc)
+		return rc;
+
+	if (adapter->req_mtu != new_mtu_with_hdr) {
+		netdev_err(netdev, "backing device cannot carry mtu %d, keeping %llu\n",
+			   new_mtu, adapter->req_mtu - ETH_HLEN);
+		adapter->desired.mtu = adapter->req_mtu;
+		return -EINVAL;
+	}
+
+	WRITE_ONCE(netdev->mtu, new_mtu);
+	return 0;
 }
 
 static netdev_features_t ibmvnic_features_check(struct sk_buff *skb,
@@ -5510,12 +5524,17 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 {
 	struct device *dev = &adapter->vdev->dev;
 	u64 *req_value;
+	u64 rsp_value;
 	char *name;
+	u16 cap;
 
 	atomic_dec(&adapter->running_cap_crqs);
 	netdev_dbg(adapter->netdev, "Outstanding request-caps: %d\n",
 		   atomic_read(&adapter->running_cap_crqs));
-	switch (be16_to_cpu(crq->request_capability_rsp.capability)) {
+
+	cap = be16_to_cpu(crq->request_capability_rsp.capability);
+
+	switch (cap) {
 	case REQ_TX_QUEUES:
 		req_value = &adapter->req_tx_queues;
 		name = "tx";
@@ -5554,20 +5573,37 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 	case SUCCESS:
 		break;
 	case PARTIALSUCCESS:
-		dev_info(dev, "req=%lld, rsp=%ld in %s queue, retrying.\n",
-			 *req_value,
-			 (long)be64_to_cpu(crq->request_capability_rsp.number),
-			 name);
+		rsp_value = be64_to_cpu(crq->request_capability_rsp.number);
 
-		if (be16_to_cpu(crq->request_capability_rsp.capability) ==
-		    REQ_MTU) {
-			pr_err("mtu of %llu is not supported. Reverting.\n",
-			       *req_value);
-			*req_value = adapter->fallback.mtu;
-		} else {
-			*req_value =
-				be64_to_cpu(crq->request_capability_rsp.number);
+		/* Covering PARTIALSUCCESS: keep the request. Otherwise
+		 * retry with rsp_value.
+		 */
+		if (cap == REQ_MTU && rsp_value >= *req_value) {
+			netdev_dbg(adapter->netdev,
+				   "backing mtu %llu covers requested %llu\n",
+				   rsp_value, *req_value);
+			break;
 		}
+
+		if (cap == REQ_MTU &&
+		    (rsp_value < adapter->min_mtu ||
+		     rsp_value > adapter->max_mtu)) {
+			dev_err(dev, "mtu %llu is outside %llu..%llu\n",
+				rsp_value, adapter->min_mtu, adapter->max_mtu);
+			return;
+		}
+
+		dev_info(dev, "req=%lld, rsp=%lld in %s queue, retrying.\n",
+			 *req_value, rsp_value, name);
+
+		/* An mtu change the device cannot carry goes back to the mtu
+		 * it replaced, and ibmvnic_change_mtu() fails it. Any other
+		 * reset settles on what the device carries.
+		 */
+		if (cap == REQ_MTU && adapter->wait_for_reset &&
+		    adapter->fallback.mtu && *req_value != adapter->fallback.mtu)
+			rsp_value = adapter->fallback.mtu;
+		*req_value = rsp_value;
 
 		send_request_cap(adapter, 1);
 		return;
