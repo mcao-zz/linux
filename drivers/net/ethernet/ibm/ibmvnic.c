@@ -2520,8 +2520,9 @@ static netdev_tx_t ibmvnic_xmit(struct sk_buff *skb, struct net_device *netdev)
 	/* The tx buffers are sized for the mtu the pools were built at,
 	 * and a reset can lower the mtu under skbs that are already
 	 * queued or come from an upper device that was not told. Other
-	 * resets keep buffers larger than a frame of the mtu, so take no
-	 * more than a buffer for the current mtu would hold.
+	 * resets and mtu changes without a reset keep buffers larger than
+	 * a frame of the mtu, so take no more than a buffer for the
+	 * current mtu would hold.
 	 */
 	buf_len = tx_pool->buf_size;
 	if (!skb_is_gso(skb))
@@ -3768,6 +3769,84 @@ out:
 	return ret;
 }
 
+static bool ltb_set_mapped(struct ibmvnic_ltb_set *ltb_set, u32 gen)
+{
+	int i;
+
+	for (i = 0; i < ltb_set->num_ltbs; i++)
+		if (!ltb_set->ltbs[i].buff || ltb_set->ltbs[i].crq_gen != gen)
+			return false;
+	return true;
+}
+
+/* Buffers mapped on an earlier connection mean the server dropped it,
+ * even where no reset is pending yet, as after a partner restart whose
+ * failover could not be queued.
+ */
+static bool pools_mapped(struct ibmvnic_adapter *adapter)
+{
+	u32 gen = READ_ONCE(adapter->crq.gen);
+	int i;
+
+	for (i = 0; i < adapter->num_active_rx_pools; i++)
+		if (!ltb_set_mapped(&adapter->rx_pool[i].ltb_set, gen))
+			return false;
+	for (i = 0; i < adapter->num_active_tx_pools; i++)
+		if (!ltb_set_mapped(&adapter->tx_pool[i].ltb_set, gen) ||
+		    !ltb_set_mapped(&adapter->tso_pool[i].ltb_set, gen))
+			return false;
+	return true;
+}
+
+static bool reset_queued(struct ibmvnic_adapter *adapter)
+{
+	unsigned long flags;
+	bool queued;
+
+	spin_lock_irqsave(&adapter->rwi_lock, flags);
+	queued = !list_empty(&adapter->rwi_list);
+	spin_unlock_irqrestore(&adapter->rwi_lock, flags);
+
+	return queued;
+}
+
+/* The CRQ is up and no reset is queued or running. The worker marks a
+ * reset as running before it takes it off the queue. Resets other than
+ * CHANGE_PARAM take rtnl, which the caller holds, and only an rtnl
+ * holder queues a CHANGE_PARAM, so one whose caller gave up is still
+ * seen here as queued or running. Reads after this see what the last
+ * reset wrote.
+ */
+static bool reset_idle(struct ibmvnic_adapter *adapter)
+{
+	return READ_ONCE(adapter->crq.active) &&
+	       !READ_ONCE(adapter->failover_pending) &&
+	       !reset_queued(adapter) &&
+	       !test_bit_acquire(0, &adapter->resetting);
+}
+
+/* The pools as built hold a frame of the mtu and are mapped on the
+ * current connection. A later reset requests the mtu again, and for a
+ * standard frame the server sets up standard buffers, so a drop from
+ * jumbo buffers to that size resets now rather than reallocating the
+ * rx pools at a failover or migration.
+ */
+static bool pools_fit_mtu(struct ibmvnic_adapter *adapter, u64 mtu_with_hdr)
+{
+	u64 std_buff_size = ALIGN(ETH_FRAME_LEN + VLAN_HLEN, L1_CACHE_BYTES);
+	u64 buff_size = ALIGN(mtu_with_hdr + VLAN_HLEN, L1_CACHE_BYTES);
+
+	if (!adapter->tx_pool || !adapter->rx_pool)
+		return false;
+	if (buff_size > adapter->tx_pool[0].buf_size ||
+	    buff_size > adapter->rx_pool[0].buff_size)
+		return false;
+	if (mtu_with_hdr <= ETH_FRAME_LEN &&
+	    adapter->rx_pool[0].buff_size > std_buff_size)
+		return false;
+	return pools_mapped(adapter);
+}
+
 static int ibmvnic_change_mtu(struct net_device *netdev, int new_mtu)
 {
 	struct ibmvnic_adapter *adapter = netdev_priv(netdev);
@@ -3776,6 +3855,29 @@ static int ibmvnic_change_mtu(struct net_device *netdev, int new_mtu)
 	unsigned long flags;
 	unsigned int mtu;
 	int rc;
+
+	ASSERT_RTNL();
+
+	/* Skip the reset when the server agreed to the new mtu on this
+	 * connection and the current buffers already carry it, keeping
+	 * desired.mtu in sync with req_mtu. The agreement and the pools
+	 * are read only once no reset can change them.
+	 */
+	if (reset_idle(adapter) &&
+	    new_mtu_with_hdr <= READ_ONCE(adapter->negotiated_mtu) &&
+	    pools_fit_mtu(adapter, new_mtu_with_hdr)) {
+		netdev_dbg(netdev, "mtu %u->%d without reset\n",
+			   netdev->mtu, new_mtu);
+
+		WRITE_ONCE(netdev->mtu, new_mtu);
+		adapter->req_mtu = new_mtu_with_hdr;
+		adapter->desired.mtu = new_mtu_with_hdr;
+
+		return 0;
+	}
+
+	netdev_dbg(netdev, "mtu %u->%d needs reset\n",
+		   netdev->mtu, new_mtu);
 
 	/* A reset left running by an earlier change that gave up sets
 	 * desired.mtu when it ends. Keep it off desired.mtu from here until
@@ -5678,6 +5780,8 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 
 	switch (crq->request_capability_rsp.rc.code) {
 	case SUCCESS:
+		if (cap == REQ_MTU)
+			WRITE_ONCE(adapter->negotiated_mtu, *req_value);
 		break;
 	case PARTIALSUCCESS:
 		rsp_value = be64_to_cpu(crq->request_capability_rsp.number);
@@ -5697,20 +5801,22 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 		/* An mtu outside min_mtu..max_mtu names no size to keep or
 		 * retry with: fall back, or go on with the request and let
 		 * login check it against the rx buffers. A covering
-		 * PARTIALSUCCESS keeps the request. Otherwise fall back, or
-		 * settle on what the device carries.
+		 * PARTIALSUCCESS keeps the request and records it.
+		 * Otherwise fall back, or settle on what the device carries.
 		 */
 		if (cap == REQ_MTU &&
 		    (rsp_value < adapter->min_mtu ||
 		     rsp_value > adapter->max_mtu)) {
 			dev_warn(dev, "REQ_MTU %llu is outside %llu..%llu\n",
 				 rsp_value, adapter->min_mtu, adapter->max_mtu);
+			WRITE_ONCE(adapter->negotiated_mtu, 0);
 			if (!fall_back)
 				break;
 			retry_value = adapter->fallback.mtu;
 		} else if (cap == REQ_MTU && rsp_value >= *req_value) {
+			WRITE_ONCE(adapter->negotiated_mtu, *req_value);
 			netdev_dbg(adapter->netdev,
-				   "backing mtu %llu covers requested %llu\n",
+				   "REQ_MTU %llu covers requested %llu\n",
 				   rsp_value, *req_value);
 			break;
 		} else if (fall_back) {
@@ -5728,6 +5834,8 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 	default:
 		dev_err(dev, "Error %d in request cap rsp\n",
 			crq->request_capability_rsp.rc.code);
+		if (cap == REQ_MTU)
+			WRITE_ONCE(adapter->negotiated_mtu, 0);
 		return;
 	}
 
@@ -5830,6 +5938,8 @@ static int handle_login_rsp(union ibmvnic_crq *login_rsp_crq,
 			 adapter->cur_rx_buf_sz, adapter->req_mtu - ETH_HLEN);
 		adapter->req_mtu = adapter->cur_rx_buf_sz;
 	}
+	if (READ_ONCE(adapter->negotiated_mtu) > adapter->cur_rx_buf_sz)
+		WRITE_ONCE(adapter->negotiated_mtu, adapter->cur_rx_buf_sz);
 	WRITE_ONCE(netdev->mtu, adapter->req_mtu - ETH_HLEN);
 
 	num_tx_pools = be32_to_cpu(adapter->login_rsp_buf->num_txsubm_subcrqs);
@@ -6152,12 +6262,14 @@ static int handle_query_phys_parms_rsp(union ibmvnic_crq *crq,
  * @adapter: ibmvnic adapter
  *
  * Bump gen so LTB mappings from the old connection can be freed locally,
- * and forget a map timeout on it.
+ * and forget a map timeout on it. Drop negotiated_mtu so an mtu agreed on
+ * the old connection cannot skip the reset after a reconnect.
  */
 static void ibmvnic_crq_gone(struct ibmvnic_adapter *adapter)
 {
 	WRITE_ONCE(adapter->crq.gen, READ_ONCE(adapter->crq.gen) + 1);
 	WRITE_ONCE(adapter->map_timed_out, false);
+	WRITE_ONCE(adapter->negotiated_mtu, 0);
 }
 
 /**
