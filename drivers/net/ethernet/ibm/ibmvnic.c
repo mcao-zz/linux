@@ -3730,10 +3730,28 @@ out:
 static int ibmvnic_change_mtu(struct net_device *netdev, int new_mtu)
 {
 	struct ibmvnic_adapter *adapter = netdev_priv(netdev);
+	unsigned int mtu;
+	int rc;
 
 	adapter->desired.mtu = new_mtu + ETH_HLEN;
 
-	return wait_for_reset(adapter);
+	rc = wait_for_reset(adapter);
+
+	/* A reset that completed settled on req_mtu, which the reset of an
+	 * adapter that was never opened does not log in with. One that did
+	 * not leaves netdev->mtu as the login response last set it, though
+	 * after -ENODEV a reset still running can move it later. Later
+	 * resets ask for whichever the interface is left at.
+	 */
+	if (!rc || rc == -EIO) {
+		mtu = adapter->req_mtu - ETH_HLEN;
+		WRITE_ONCE(netdev->mtu, mtu);
+	} else {
+		mtu = READ_ONCE(netdev->mtu);
+	}
+	adapter->desired.mtu = mtu + ETH_HLEN;
+
+	return rc;
 }
 
 static netdev_features_t ibmvnic_features_check(struct sk_buff *skb,
@@ -4583,6 +4601,7 @@ static void send_request_cap(struct ibmvnic_adapter *adapter, int retry)
 		int entries_page = 4 * PAGE_SIZE / (sizeof(u64) * 4);
 
 		atomic_set(&adapter->running_cap_crqs, cap_reqs);
+		adapter->req_mtu_retried = false;
 
 		if (adapter->min_tx_entries_per_subcrq > entries_page ||
 		    adapter->min_rx_add_entries_per_subcrq > entries_page) {
@@ -5536,12 +5555,19 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 {
 	struct device *dev = &adapter->vdev->dev;
 	u64 *req_value;
+	u64 retry_value;
+	u64 rsp_value;
+	bool fall_back;
 	char *name;
+	u16 cap;
 
 	atomic_dec(&adapter->running_cap_crqs);
 	netdev_dbg(adapter->netdev, "Outstanding request-caps: %d\n",
 		   atomic_read(&adapter->running_cap_crqs));
-	switch (be16_to_cpu(crq->request_capability_rsp.capability)) {
+
+	cap = be16_to_cpu(crq->request_capability_rsp.capability);
+
+	switch (cap) {
 	case REQ_TX_QUEUES:
 		req_value = &adapter->req_tx_queues;
 		name = "tx";
@@ -5571,8 +5597,7 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 		name = "promisc";
 		break;
 	default:
-		dev_err(dev, "Got invalid cap request rsp %d\n",
-			crq->request_capability.capability);
+		dev_err(dev, "Got invalid cap request rsp %u\n", cap);
 		return;
 	}
 
@@ -5580,20 +5605,45 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 	case SUCCESS:
 		break;
 	case PARTIALSUCCESS:
-		dev_info(dev, "req=%lld, rsp=%ld in %s queue, retrying.\n",
-			 *req_value,
-			 (long)be64_to_cpu(crq->request_capability_rsp.number),
-			 name);
+		rsp_value = be64_to_cpu(crq->request_capability_rsp.number);
+		retry_value = rsp_value;
 
-		if (be16_to_cpu(crq->request_capability_rsp.capability) ==
-		    REQ_MTU) {
+		/* fallback.mtu is the mtu an mtu change replaces; outside a
+		 * change it is stale or 0. Only the first answer of a change
+		 * goes back to it, so a server whose answers keep moving
+		 * cannot bounce the request between the two.
+		 */
+		fall_back = cap == REQ_MTU && adapter->wait_for_reset &&
+			    !adapter->req_mtu_retried &&
+			    adapter->fallback.mtu >= adapter->min_mtu &&
+			    *req_value != adapter->fallback.mtu;
+
+		/* An mtu outside min_mtu..max_mtu names no size to keep or
+		 * retry with: fall back, or go on with the request. Any
+		 * other reset keeps a request the device covers and
+		 * otherwise settles on what the device carries.
+		 */
+		if (cap == REQ_MTU &&
+		    (rsp_value < adapter->min_mtu ||
+		     rsp_value > adapter->max_mtu)) {
+			dev_warn(dev, "REQ_MTU %llu is outside %llu..%llu\n",
+				 rsp_value, adapter->min_mtu, adapter->max_mtu);
+			if (!fall_back)
+				break;
+			retry_value = adapter->fallback.mtu;
+		} else if (fall_back) {
 			pr_err("mtu of %llu is not supported. Reverting.\n",
 			       *req_value);
-			*req_value = adapter->fallback.mtu;
-		} else {
-			*req_value =
-				be64_to_cpu(crq->request_capability_rsp.number);
+			retry_value = adapter->fallback.mtu;
+		} else if (cap == REQ_MTU && rsp_value >= *req_value) {
+			break;
 		}
+
+		dev_info(dev, "req=%llu, rsp=%llu in %s queue, retrying.\n",
+			 *req_value, rsp_value, name);
+		*req_value = retry_value;
+		if (cap == REQ_MTU)
+			adapter->req_mtu_retried = true;
 
 		send_request_cap(adapter, 1);
 		return;
@@ -5831,7 +5881,9 @@ static void handle_query_cap_rsp(union ibmvnic_crq *crq,
 			   adapter->promisc_supported);
 		break;
 	case MIN_MTU:
-		adapter->min_mtu = be64_to_cpu(crq->query_capability.number);
+		/* netdev->mtu is req_mtu - ETH_HLEN, so keep that positive */
+		adapter->min_mtu = max_t(u64, ETH_MIN_MTU + ETH_HLEN,
+					 be64_to_cpu(crq->query_capability.number));
 		netdev->min_mtu = adapter->min_mtu - ETH_HLEN;
 		netdev_dbg(netdev, "min_mtu = %lld\n", adapter->min_mtu);
 		break;
