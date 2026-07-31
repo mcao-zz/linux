@@ -1074,4 +1074,5 @@ struct ibmvnic_adapter {
 
 	struct ibmvnic_tunables desired;
 	struct ibmvnic_tunables fallback;
+	bool req_mtu_retried; /* REQ_MTU retried in this negotiation */
 };
