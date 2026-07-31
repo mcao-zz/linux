@@ -993,6 +993,7 @@ struct ibmvnic_adapter {
 	struct completion reset_done;
 	int reset_done_rc;
 	bool wait_for_reset;
+	bool mtu_change_pending; /* ibmvnic_change_mtu() owns desired.mtu */
 
 	/* CPU hotplug instances for online & dead */
 	struct hlist_node node;
@@ -1074,4 +1075,5 @@ struct ibmvnic_adapter {
 
 	struct ibmvnic_tunables desired;
 	struct ibmvnic_tunables fallback;
+	bool req_mtu_retried; /* REQ_MTU retried in this negotiation */
 };
