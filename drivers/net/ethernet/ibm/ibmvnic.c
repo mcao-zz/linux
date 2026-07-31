@@ -3703,10 +3703,46 @@ out:
 static int ibmvnic_change_mtu(struct net_device *netdev, int new_mtu)
 {
 	struct ibmvnic_adapter *adapter = netdev_priv(netdev);
+	u64 new_mtu_with_hdr = new_mtu + ETH_HLEN;
+	unsigned int old_mtu = netdev->mtu;
+	unsigned int mtu;
+	int rc;
 
-	adapter->desired.mtu = new_mtu + ETH_HLEN;
+	adapter->desired.mtu = new_mtu_with_hdr;
 
-	return wait_for_reset(adapter);
+	rc = wait_for_reset(adapter);
+
+	/* A reset that completed settled on req_mtu, which the reset of an
+	 * adapter that was never opened does not log in with. One that did
+	 * not leaves netdev->mtu as the login response last set it. Later
+	 * resets ask for whichever the interface is left at.
+	 */
+	if (!rc || rc == -EIO) {
+		mtu = adapter->req_mtu - ETH_HLEN;
+		WRITE_ONCE(netdev->mtu, mtu);
+	} else {
+		mtu = READ_ONCE(netdev->mtu);
+	}
+	adapter->desired.mtu = mtu + ETH_HLEN;
+
+	if (mtu == new_mtu)
+		return 0;
+
+	/* The core only notifies a change when this returns 0, so an mtu
+	 * that moved anywhere is reported as a success.
+	 */
+	if (mtu != old_mtu) {
+		netdev_warn(netdev, "backing device cannot carry mtu %d, mtu is %u\n",
+			    new_mtu, mtu);
+		return 0;
+	}
+
+	if (!rc) {
+		netdev_err(netdev, "backing device cannot carry mtu %d\n",
+			   new_mtu);
+		rc = -EINVAL;
+	}
+	return rc;
 }
 
 static netdev_features_t ibmvnic_features_check(struct sk_buff *skb,
@@ -5510,12 +5546,18 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 {
 	struct device *dev = &adapter->vdev->dev;
 	u64 *req_value;
+	u64 retry_value;
+	u64 rsp_value;
 	char *name;
+	u16 cap;
 
 	atomic_dec(&adapter->running_cap_crqs);
 	netdev_dbg(adapter->netdev, "Outstanding request-caps: %d\n",
 		   atomic_read(&adapter->running_cap_crqs));
-	switch (be16_to_cpu(crq->request_capability_rsp.capability)) {
+
+	cap = be16_to_cpu(crq->request_capability_rsp.capability);
+
+	switch (cap) {
 	case REQ_TX_QUEUES:
 		req_value = &adapter->req_tx_queues;
 		name = "tx";
@@ -5554,20 +5596,39 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 	case SUCCESS:
 		break;
 	case PARTIALSUCCESS:
-		dev_info(dev, "req=%lld, rsp=%ld in %s queue, retrying.\n",
-			 *req_value,
-			 (long)be64_to_cpu(crq->request_capability_rsp.number),
-			 name);
+		rsp_value = be64_to_cpu(crq->request_capability_rsp.number);
+		retry_value = rsp_value;
 
-		if (be16_to_cpu(crq->request_capability_rsp.capability) ==
-		    REQ_MTU) {
-			pr_err("mtu of %llu is not supported. Reverting.\n",
-			       *req_value);
-			*req_value = adapter->fallback.mtu;
-		} else {
-			*req_value =
-				be64_to_cpu(crq->request_capability_rsp.number);
+		/* An mtu outside min_mtu..max_mtu names no size to keep or
+		 * retry with. An mtu change goes back to the mtu it replaces;
+		 * any other reset goes on with its request, and login checks
+		 * it against the rx buffers. A covering PARTIALSUCCESS keeps
+		 * the request. Otherwise an mtu change also goes back to the
+		 * mtu it replaces, and any other reset settles on what the
+		 * device carries.
+		 */
+		if (cap == REQ_MTU &&
+		    (rsp_value < adapter->min_mtu ||
+		     rsp_value > adapter->max_mtu)) {
+			dev_err(dev, "REQ_MTU %llu is outside %llu..%llu\n",
+				rsp_value, adapter->min_mtu, adapter->max_mtu);
+			if (!adapter->wait_for_reset ||
+			    *req_value == adapter->fallback.mtu)
+				break;
+			retry_value = adapter->fallback.mtu;
+		} else if (cap == REQ_MTU && rsp_value >= *req_value) {
+			netdev_dbg(adapter->netdev,
+				   "backing mtu %llu covers requested %llu\n",
+				   rsp_value, *req_value);
+			break;
+		} else if (cap == REQ_MTU && adapter->wait_for_reset &&
+			   *req_value != adapter->fallback.mtu) {
+			retry_value = adapter->fallback.mtu;
 		}
+
+		dev_info(dev, "req=%llu, rsp=%llu in %s queue, retrying.\n",
+			 *req_value, rsp_value, name);
+		*req_value = retry_value;
 
 		send_request_cap(adapter, 1);
 		return;
@@ -5624,8 +5685,6 @@ static int handle_login_rsp(union ibmvnic_crq *login_rsp_crq,
 		return 0;
 	}
 
-	netdev->mtu = adapter->req_mtu - ETH_HLEN;
-
 	netdev_dbg(adapter->netdev, "Login Response Buffer:\n");
 	ibmvnic_print_hex_dump(netdev, adapter->login_rsp_buf,
 			       adapter->login_rsp_buf_sz);
@@ -5662,6 +5721,23 @@ static int handle_login_rsp(union ibmvnic_crq *login_rsp_crq,
 	 * first entry.
 	 */
 	adapter->cur_rx_buf_sz = be64_to_cpu(size_array[0]);
+
+	/* The rx buffers the server set up must hold a full frame. A
+	 * REQ_MTU answer that covered more than that is believed only
+	 * as far as the buffers go.
+	 */
+	if (adapter->cur_rx_buf_sz < adapter->min_mtu) {
+		dev_err(dev, "FATAL: Login rsp rx buffer size %u below %llu\n",
+			adapter->cur_rx_buf_sz, adapter->min_mtu);
+		ibmvnic_reset(adapter, VNIC_RESET_FATAL);
+		return -EIO;
+	}
+	if (adapter->cur_rx_buf_sz < adapter->req_mtu) {
+		dev_warn(dev, "rx buffers of %u cannot carry mtu %llu\n",
+			 adapter->cur_rx_buf_sz, adapter->req_mtu - ETH_HLEN);
+		adapter->req_mtu = adapter->cur_rx_buf_sz;
+	}
+	WRITE_ONCE(netdev->mtu, adapter->req_mtu - ETH_HLEN);
 
 	num_tx_pools = be32_to_cpu(adapter->login_rsp_buf->num_txsubm_subcrqs);
 	num_rx_pools = be32_to_cpu(adapter->login_rsp_buf->num_rxadd_subcrqs);
