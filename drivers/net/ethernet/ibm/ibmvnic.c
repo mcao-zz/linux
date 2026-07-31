@@ -1298,7 +1298,8 @@ static int init_one_tx_pool(struct net_device *netdev,
  *
  * Check if the existing tx pools in the adapter can be reused. The
  * pools can be reused if the pool parameters (number of pools,
- * number of buffers in the pool and mtu) have not changed.
+ * number of buffers in the pool and mtu) have not changed, or, outside
+ * a reset wait_for_reset() waits on, if the buffers still hold the mtu.
  *
  * NOTE: This assumes that all pools have the same number of buffers
  *       which is the case currently. If that changes, we must fix this.
@@ -1321,12 +1322,20 @@ static bool reuse_tx_pools(struct ibmvnic_adapter *adapter)
 	old_mtu = adapter->prev_mtu;
 	new_mtu = adapter->req_mtu;
 
-	if (old_mtu != new_mtu ||
-	    old_num_pools != new_num_pools ||
+	if (old_num_pools != new_num_pools ||
 	    old_pool_size != new_pool_size)
 		return false;
 
-	return true;
+	/* A reset wait_for_reset() waits on, for an mtu, ring or channel
+	 * change, sizes the buffers to the mtu. Any other reset keeps
+	 * buffers that still hold it rather than reallocate them during a
+	 * failover or migration.
+	 */
+	if (adapter->wait_for_reset)
+		return old_mtu == new_mtu;
+
+	return ALIGN(new_mtu + VLAN_HLEN, L1_CACHE_BYTES) <=
+	       ALIGN(old_mtu + VLAN_HLEN, L1_CACHE_BYTES);
 }
 
 /**
@@ -1352,8 +1361,7 @@ static int init_tx_pools(struct net_device *netdev)
 	num_pools = adapter->req_tx_queues;
 
 	/* We must notify the VIOS about the LTB on all resets - but we only
-	 * need to alloc/populate pools if either the number of buffers or
-	 * size of each buffer in the pool has changed.
+	 * need to alloc/populate pools if reuse_tx_pools() cannot keep them.
 	 */
 	if (reuse_tx_pools(adapter)) {
 		netdev_dbg(netdev, "Reusing tx pools\n");
@@ -2469,6 +2477,7 @@ static netdev_tx_t ibmvnic_xmit(struct sk_buff *skb, struct net_device *netdev)
 	unsigned int skblen;
 	union sub_crq tx_crq;
 	unsigned int offset;
+	u32 buf_len;
 	bool use_scrq_send_direct = false;
 	int num_entries = 1;
 	unsigned char *dst;
@@ -2510,11 +2519,18 @@ static netdev_tx_t ibmvnic_xmit(struct sk_buff *skb, struct net_device *netdev)
 
 	/* The tx buffers are sized for the mtu the pools were built at,
 	 * and a reset can lower the mtu under skbs that are already
-	 * queued or come from an upper device that was not told.
+	 * queued or come from an upper device that was not told. Other
+	 * resets keep buffers larger than a frame of the mtu, so take no
+	 * more than a buffer for the current mtu would hold.
 	 */
-	if (unlikely(skb->len > tx_pool->buf_size)) {
-		dev_warn_ratelimited(dev, "tx frame of %u bytes exceeds %d byte tx buffer\n",
-				     skb->len, tx_pool->buf_size);
+	buf_len = tx_pool->buf_size;
+	if (!skb_is_gso(skb))
+		buf_len = min_t(u32, buf_len,
+				ALIGN(READ_ONCE(netdev->mtu) + VLAN_ETH_HLEN,
+				      L1_CACHE_BYTES));
+	if (unlikely(skb->len > buf_len)) {
+		dev_warn_ratelimited(dev, "tx frame of %u bytes exceeds %u byte limit\n",
+				     skb->len, buf_len);
 		dev_kfree_skb_any(skb);
 		tx_send_failed++;
 		tx_dropped++;
@@ -2543,7 +2559,7 @@ static netdev_tx_t ibmvnic_xmit(struct sk_buff *skb, struct net_device *netdev)
 	map_txpool_buf_to_ltb(tx_pool, bufidx, &ltb, &offset);
 
 	dst = ltb->buff + offset;
-	memset(dst, 0, tx_pool->buf_size);
+	memset(dst, 0, buf_len);
 	data_dma_addr = ltb->addr + offset;
 
 	/* if we are going to send_subcrq_direct this then we need to
