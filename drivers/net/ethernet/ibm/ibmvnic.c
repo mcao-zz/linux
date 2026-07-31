@@ -457,6 +457,7 @@ static int alloc_long_term_buff(struct ibmvnic_adapter *adapter,
 {
 	struct device *dev = &adapter->vdev->dev;
 	u64 prev = 0;
+	u32 gen;
 	int rc;
 
 	if (!reuse_ltb(ltb, size)) {
@@ -495,12 +496,17 @@ static int alloc_long_term_buff(struct ibmvnic_adapter *adapter,
 	adapter->fw_done_rc = 0;
 	reinit_completion(&adapter->fw_done);
 
+	/* Snapshot gen before the map wait so a reconnect mid-wait is stale. */
+	gen = READ_ONCE(adapter->crq.gen);
+	ltb->crq_gen = gen;
+
 	rc = send_request_map(adapter, ltb->addr, ltb->size, ltb->map_id);
 	if (rc) {
 		dev_err(dev, "send_request_map failed, rc = %d\n", rc);
-		goto out;
+		goto not_mapped;
 	}
 
+	/* On a timeout the VIOS may still map it, so keep gen. */
 	rc = ibmvnic_wait_for_completion(adapter, &adapter->fw_done, 10000);
 	if (rc) {
 		dev_err(dev, "LTB map request aborted or timed out, rc = %d\n",
@@ -512,9 +518,13 @@ static int alloc_long_term_buff(struct ibmvnic_adapter *adapter,
 		dev_err(dev, "Couldn't map LTB, rc = %d\n",
 			adapter->fw_done_rc);
 		rc = -EIO;
-		goto out;
+		goto not_mapped;
 	}
 	rc = 0;
+	goto out;
+not_mapped:
+	/* The VIOS has no mapping for it, so there is nothing to unmap. */
+	ltb->crq_gen = gen - 1;
 out:
 	/* don't free LTB on communication error - see function header */
 	mutex_unlock(&adapter->fw_lock);
@@ -529,13 +539,10 @@ static void free_long_term_buff(struct ibmvnic_adapter *adapter,
 	if (!ltb->buff)
 		return;
 
-	/* VIOS automatically unmaps the long term buffer at remote
-	 * end for the following resets:
-	 * FAILOVER, MOBILITY, TIMEOUT.
+	/* The VIOS drops every mapping when the crq goes away, so only
+	 * unmap one made on the current connection.
 	 */
-	if (adapter->reset_reason != VNIC_RESET_FAILOVER &&
-	    adapter->reset_reason != VNIC_RESET_MOBILITY &&
-	    adapter->reset_reason != VNIC_RESET_TIMEOUT)
+	if (ltb->crq_gen == READ_ONCE(adapter->crq.gen))
 		send_request_unmap(adapter, ltb->map_id);
 
 	dma_free_coherent(dev, ltb->size, ltb->buff, ltb->addr);
@@ -5952,6 +5959,18 @@ static int handle_query_phys_parms_rsp(union ibmvnic_crq *crq,
 	return rc;
 }
 
+/**
+ * ibmvnic_crq_deactivate() - Mark the crq connection inactive
+ * @adapter: ibmvnic adapter
+ *
+ * Bump gen so LTB mappings from the old connection can be freed locally.
+ */
+static void ibmvnic_crq_deactivate(struct ibmvnic_adapter *adapter)
+{
+	adapter->crq.active = false;
+	WRITE_ONCE(adapter->crq.gen, READ_ONCE(adapter->crq.gen) + 1);
+}
+
 static void ibmvnic_handle_crq(union ibmvnic_crq *crq,
 			       struct ibmvnic_adapter *adapter)
 {
@@ -6014,7 +6033,7 @@ static void ibmvnic_handle_crq(union ibmvnic_crq *crq,
 		return;
 	case IBMVNIC_CRQ_XPORT_EVENT:
 		netif_carrier_off(netdev);
-		adapter->crq.active = false;
+		ibmvnic_crq_deactivate(adapter);
 		/* terminate any thread waiting for a response
 		 * from the device
 		 */
@@ -6219,7 +6238,7 @@ static int ibmvnic_reset_crq(struct ibmvnic_adapter *adapter)
 
 	memset(crq->msgs, 0, PAGE_SIZE);
 	crq->cur = 0;
-	crq->active = false;
+	ibmvnic_crq_deactivate(adapter);
 
 	/* And re-open it again */
 	rc = plpar_hcall_norets(H_REG_CRQ, vdev->unit_address,
@@ -6254,7 +6273,7 @@ static void release_crq_queue(struct ibmvnic_adapter *adapter)
 			 DMA_BIDIRECTIONAL);
 	free_page((unsigned long)crq->msgs);
 	crq->msgs = NULL;
-	crq->active = false;
+	ibmvnic_crq_deactivate(adapter);
 }
 
 static int init_crq_queue(struct ibmvnic_adapter *adapter)
