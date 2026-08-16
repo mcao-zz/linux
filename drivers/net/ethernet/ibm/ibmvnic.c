@@ -3755,8 +3755,12 @@ static int ibmvnic_change_mtu(struct net_device *netdev, int new_mtu)
 	/* Skip the reset when backing_mtu and the current TX/RX buffers
 	 * already cover the new mtu. Keep desired.mtu in sync with req_mtu.
 	 * cur_rx_buf_sz is 0 before the first login; do not skip then.
+	 * Do not skip during reset, failover, or while the CRQ is down.
 	 */
-	if (new_mtu_with_hdr <= adapter->backing_mtu &&
+	if (!test_bit(0, &adapter->resetting) &&
+	    !adapter->failover_pending &&
+	    adapter->crq.active &&
+	    new_mtu_with_hdr <= adapter->backing_mtu &&
 	    new_buff_size <= old_buff_size &&
 	    rx_buff_size && new_buff_size <= rx_buff_size) {
 		netdev_dbg(netdev, "mtu %u->%d without reset\n",
@@ -3769,7 +3773,7 @@ static int ibmvnic_change_mtu(struct net_device *netdev, int new_mtu)
 		return 0;
 	}
 
-	netdev_dbg(netdev, "mtu %u->%d needs larger buffers, resetting\n",
+	netdev_dbg(netdev, "mtu %u->%d needs reset\n",
 		   netdev->mtu, new_mtu);
 
 	adapter->desired.mtu = new_mtu_with_hdr;
@@ -6054,14 +6058,17 @@ static int handle_query_phys_parms_rsp(union ibmvnic_crq *crq,
 
 /**
  * ibmvnic_crq_deactivate() - Mark the crq connection inactive
- * @crq: crq queue
+ * @adapter: ibmvnic adapter
  *
  * Bump gen so LTB mappings from the old connection can be freed locally.
+ * Drop backing_mtu so a stale covering size cannot skip reset after
+ * reconnect.
  */
-static void ibmvnic_crq_deactivate(struct ibmvnic_crq_queue *crq)
+static void ibmvnic_crq_deactivate(struct ibmvnic_adapter *adapter)
 {
-	crq->active = false;
-	crq->gen++;
+	adapter->crq.active = false;
+	adapter->crq.gen++;
+	adapter->backing_mtu = 0;
 }
 
 static void ibmvnic_handle_crq(union ibmvnic_crq *crq,
@@ -6126,7 +6133,7 @@ static void ibmvnic_handle_crq(union ibmvnic_crq *crq,
 		return;
 	case IBMVNIC_CRQ_XPORT_EVENT:
 		netif_carrier_off(netdev);
-		ibmvnic_crq_deactivate(&adapter->crq);
+		ibmvnic_crq_deactivate(adapter);
 		/* terminate any thread waiting for a response
 		 * from the device
 		 */
@@ -6331,7 +6338,7 @@ static int ibmvnic_reset_crq(struct ibmvnic_adapter *adapter)
 
 	memset(crq->msgs, 0, PAGE_SIZE);
 	crq->cur = 0;
-	ibmvnic_crq_deactivate(crq);
+	ibmvnic_crq_deactivate(adapter);
 
 	/* And re-open it again */
 	rc = plpar_hcall_norets(H_REG_CRQ, vdev->unit_address,
@@ -6366,7 +6373,7 @@ static void release_crq_queue(struct ibmvnic_adapter *adapter)
 			 DMA_BIDIRECTIONAL);
 	free_page((unsigned long)crq->msgs);
 	crq->msgs = NULL;
-	ibmvnic_crq_deactivate(crq);
+	ibmvnic_crq_deactivate(adapter);
 }
 
 static int init_crq_queue(struct ibmvnic_adapter *adapter)
