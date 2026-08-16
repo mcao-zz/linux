@@ -3743,19 +3743,22 @@ static int ibmvnic_change_mtu(struct net_device *netdev, int new_mtu)
 {
 	struct ibmvnic_adapter *adapter = netdev_priv(netdev);
 	u64 new_mtu_with_hdr = new_mtu + ETH_HLEN;
-	u64 old_buff_size, new_buff_size;
+	u64 old_buff_size, new_buff_size, rx_buff_size;
 
 	if (adapter->req_mtu == new_mtu_with_hdr)
 		return 0;
 
 	old_buff_size = ALIGN(adapter->prev_mtu + VLAN_HLEN, L1_CACHE_BYTES);
 	new_buff_size = ALIGN(new_mtu_with_hdr + VLAN_HLEN, L1_CACHE_BYTES);
+	rx_buff_size = ALIGN(adapter->cur_rx_buf_sz, L1_CACHE_BYTES);
 
-	/* Skip the reset when backing_mtu and the current buffers already
-	 * cover the new mtu. Keep desired.mtu in sync with req_mtu.
+	/* Skip the reset when backing_mtu and the current TX/RX buffers
+	 * already cover the new mtu. Keep desired.mtu in sync with req_mtu.
+	 * cur_rx_buf_sz is 0 before the first login; do not skip then.
 	 */
 	if (new_mtu_with_hdr <= adapter->backing_mtu &&
-	    new_buff_size <= old_buff_size) {
+	    new_buff_size <= old_buff_size &&
+	    rx_buff_size && new_buff_size <= rx_buff_size) {
 		netdev_dbg(netdev, "mtu %u->%d without reset\n",
 			   netdev->mtu, new_mtu);
 
