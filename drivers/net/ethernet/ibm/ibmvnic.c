@@ -432,6 +432,56 @@ static bool reuse_ltb(struct ibmvnic_long_term_buff *ltb, int size)
 }
 
 /**
+ * ibmvnic_map_ltb() - Ask the VIOS to map a long term buffer
+ * @adapter: ibmvnic adapter
+ * @ltb:     buffer to map
+ * @map_sent: set true if send_request_map() was issued; may be NULL
+ *
+ * Snapshot crq gen before the map wait so a reconnect mid-wait is stale.
+ *
+ * Return: 0 on success, a negative value otherwise.
+ */
+static int ibmvnic_map_ltb(struct ibmvnic_adapter *adapter,
+			   struct ibmvnic_long_term_buff *ltb, bool *map_sent)
+{
+	struct device *dev = &adapter->vdev->dev;
+	int rc;
+
+	if (map_sent)
+		*map_sent = false;
+
+	mutex_lock(&adapter->fw_lock);
+	adapter->fw_done_rc = 0;
+	reinit_completion(&adapter->fw_done);
+	ltb->crq_gen = adapter->crq.gen;
+
+	rc = send_request_map(adapter, ltb->addr, ltb->size, ltb->map_id);
+	if (rc) {
+		dev_err(dev, "send_request_map failed, rc = %d\n", rc);
+		goto out;
+	}
+
+	if (map_sent)
+		*map_sent = true;
+
+	rc = ibmvnic_wait_for_completion(adapter, &adapter->fw_done, 10000);
+	if (rc) {
+		dev_err(dev, "LTB map request aborted or timed out, rc = %d\n",
+			rc);
+		goto out;
+	}
+
+	if (adapter->fw_done_rc) {
+		dev_err(dev, "Couldn't map LTB, rc = %d\n",
+			adapter->fw_done_rc);
+		rc = -EIO;
+	}
+out:
+	mutex_unlock(&adapter->fw_lock);
+	return rc;
+}
+
+/**
  * alloc_long_term_buff() - Allocate a long term buffer (LTB)
  *
  * @adapter: ibmvnic adapter associated to the LTB
@@ -440,13 +490,15 @@ static bool reuse_ltb(struct ibmvnic_long_term_buff *ltb, int size)
  *
  * Allocate an LTB of the specified size and notify VIOS.
  *
- * If the given @ltb already has the correct size, reuse it. Otherwise if
- * its non-NULL, free it. Then allocate a new one of the correct size.
- * Notify the VIOS either way since we may now be working with a new VIOS.
+ * If the given @ltb already has the correct size, reuse it. Otherwise
+ * allocate a replacement and map it with the VIOS before freeing the
+ * old one, so an alloc or map failure leaves the previous buffer in
+ * place. Notify the VIOS either way since we may now be working with
+ * a new VIOS.
  *
  * Allocating larger chunks of memory during resets, specially LPM or under
  * low memory situations can cause resets to fail/timeout and for LPAR to
- * lose connectivity. So hold onto the LTB even if we fail to communicate
+ * lose connectivity. Hold onto an existing LTB if we fail to communicate
  * with the VIOS and reuse it on next open. Free LTB when adapter is closed.
  *
  * Return: 0 if we were able to allocate the LTB and notify the VIOS and
@@ -457,6 +509,7 @@ static int alloc_long_term_buff(struct ibmvnic_adapter *adapter,
 {
 	struct ibmvnic_long_term_buff new_ltb = {};
 	struct device *dev = &adapter->vdev->dev;
+	bool map_sent = false;
 	u64 prev = 0;
 	int rc;
 
@@ -483,47 +536,34 @@ static int alloc_long_term_buff(struct ibmvnic_adapter *adapter,
 			"Allocated new LTB [map %d, size 0x%llx was 0x%llx]\n",
 			 new_ltb.map_id, new_ltb.size, prev);
 
+		/* Map the new buffer before freeing the old one. */
+		memset(new_ltb.buff, 0, new_ltb.size);
+		rc = ibmvnic_map_ltb(adapter, &new_ltb, &map_sent);
+		if (rc) {
+			if (map_sent) {
+				free_long_term_buff(adapter, &new_ltb);
+			} else {
+				dma_free_coherent(dev, new_ltb.size,
+						  new_ltb.buff, new_ltb.addr);
+				bitmap_clear(adapter->map_ids, new_ltb.map_id,
+					     1);
+			}
+			return rc;
+		}
+
 		free_long_term_buff(adapter, ltb);
 		*ltb = new_ltb;
-	} else {
-		dev_dbg(dev, "Reusing LTB [map %d, size 0x%llx]\n",
-			ltb->map_id, ltb->size);
+		return 0;
 	}
+
+	dev_dbg(dev, "Reusing LTB [map %d, size 0x%llx]\n",
+		ltb->map_id, ltb->size);
 
 	/* Ensure ltb is zeroed - specially when reusing it. */
 	memset(ltb->buff, 0, ltb->size);
 
-	mutex_lock(&adapter->fw_lock);
-	adapter->fw_done_rc = 0;
-	reinit_completion(&adapter->fw_done);
-
-	/* Snapshot gen before the map wait so a reconnect mid-wait is stale. */
-	ltb->crq_gen = adapter->crq.gen;
-
-	rc = send_request_map(adapter, ltb->addr, ltb->size, ltb->map_id);
-	if (rc) {
-		dev_err(dev, "send_request_map failed, rc = %d\n", rc);
-		goto out;
-	}
-
-	rc = ibmvnic_wait_for_completion(adapter, &adapter->fw_done, 10000);
-	if (rc) {
-		dev_err(dev, "LTB map request aborted or timed out, rc = %d\n",
-			rc);
-		goto out;
-	}
-
-	if (adapter->fw_done_rc) {
-		dev_err(dev, "Couldn't map LTB, rc = %d\n",
-			adapter->fw_done_rc);
-		rc = -EIO;
-		goto out;
-	}
-	rc = 0;
-out:
 	/* don't free LTB on communication error - see function header */
-	mutex_unlock(&adapter->fw_lock);
-	return rc;
+	return ibmvnic_map_ltb(adapter, ltb, NULL);
 }
 
 static void free_long_term_buff(struct ibmvnic_adapter *adapter,
