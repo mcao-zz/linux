@@ -1018,10 +1018,14 @@ static void ibmveth_retire_rx_no_buffer(struct ibmveth_adapter *adapter,
 	WRITE_ONCE(qstats->no_buffer_drops, 0);
 }
 
-/* replenish routine */
-static void ibmveth_replenish_task(struct ibmveth_adapter *adapter,
+/* replenish routine
+ *
+ * Return: false if a refill failed and left a pool below its threshold
+ */
+static bool ibmveth_replenish_task(struct ibmveth_adapter *adapter,
 				   int queue_index)
 {
+	bool ok = true;
 	int i;
 
 	IBMVETH_STAT_INC(adapter->rx_qstats[queue_index].replenish_task_cycles);
@@ -1031,12 +1035,36 @@ static void ibmveth_replenish_task(struct ibmveth_adapter *adapter,
 			&adapter->rx_buff_pool[queue_index][i];
 
 		if (pool->active &&
-		    (atomic_read(&pool->available) < pool->threshold))
+		    (atomic_read(&pool->available) < pool->threshold)) {
 			ibmveth_replenish_buffer_pool(adapter, pool,
 						      queue_index);
+			if (atomic_read(&pool->available) < pool->threshold)
+				ok = false;
+		}
 	}
 
 	ibmveth_update_rx_no_buffer(adapter, queue_index);
+	return ok;
+}
+
+#define IBMVETH_REFILL_DELAY	(HZ / 10)
+
+/* A queue left without buffers receives nothing, so it gets no interrupt
+ * and no poll to refill it. Kick NAPI so the refill is retried from the
+ * poll, which stays its only caller.
+ */
+static void ibmveth_refill_work(struct work_struct *work)
+{
+	struct ibmveth_adapter *adapter =
+		container_of(to_delayed_work(work), struct ibmveth_adapter,
+			     refill_work);
+	int i;
+
+	/* Run the polls at local_bh_enable(), not at the next interrupt */
+	local_bh_disable();
+	for (i = 0; i < adapter->num_rx_queues; i++)
+		ibmveth_schedule_rx_queue(adapter, i);
+	local_bh_enable();
 }
 
 /* empty and free ana buffer pool - also used to do cleanup in error paths */
@@ -1768,6 +1796,8 @@ static int ibmveth_close(struct net_device *netdev)
 	netif_tx_disable(netdev);
 
 	ibmveth_cleanup_rx_interrupts(adapter);
+	/* NAPI is disabled, so no poll can queue it again */
+	cancel_delayed_work_sync(&adapter->refill_work);
 	WRITE_ONCE(adapter->mq_hfunc, false);
 	adapter->mq_hfunc_reopened = false;
 
@@ -2824,8 +2854,9 @@ static int ibmveth_poll(struct napi_struct *napi, int budget)
 	/* netpoll polls with budget 0 for TX only, and is not serialized
 	 * with a NAPI poll that was already running when it was set up
 	 */
-	if (budget)
-		ibmveth_replenish_task(adapter, queue_index);
+	if (budget && !ibmveth_replenish_task(adapter, queue_index))
+		schedule_delayed_work(&adapter->refill_work,
+				      IBMVETH_REFILL_DELAY);
 
 	if (frames_processed == budget)
 		goto out;
@@ -3251,6 +3282,7 @@ static int ibmveth_probe(struct vio_dev *dev, const struct vio_device_id *id)
 	adapter->vdev = dev;
 	adapter->netdev = netdev;
 	INIT_WORK(&adapter->work, ibmveth_reset);
+	INIT_DELAYED_WORK(&adapter->refill_work, ibmveth_refill_work);
 	adapter->mcastFilterSize = be32_to_cpu(*mcastFilterSize_p);
 	ibmveth_init_link_settings(netdev);
 

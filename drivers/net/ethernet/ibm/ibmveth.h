@@ -304,6 +304,7 @@ struct ibmveth_adapter {
 	struct net_device *netdev;
 	struct napi_struct napi[IBMVETH_MAX_RX_QUEUES];
 	struct work_struct work;
+	struct delayed_work refill_work;
 	unsigned int mcastFilterSize;
 	void *buffer_list_addr[IBMVETH_MAX_RX_QUEUES];
 	void *filter_list_addr;
