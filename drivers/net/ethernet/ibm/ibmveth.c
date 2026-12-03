@@ -1710,6 +1710,19 @@ static int ibmveth_open(struct net_device *netdev)
 	if (rc)
 		goto out_free_buffer_pools;
 
+	/* Post the initial buffers here, before NAPI is enabled and before any
+	 * IRQ is requested. register_rx_queues() leaves every queue masked in
+	 * PHYP and no handler exists yet, so nothing can run replenish or
+	 * recycle concurrently and this loop is the only writer of the pool
+	 * state. Arming after setup_rx_interrupts() instead would race the
+	 * first poll: open()'s replenish walks pool->free_map from
+	 * consumer_index at the same time the poll's replenish/recycle does,
+	 * which consumes entries twice and trips the INVALID_MAP WARN (then a
+	 * reset).
+	 */
+	for (i = 0; i < adapter->num_rx_queues; i++)
+		ibmveth_replenish_task(adapter, i);
+
 	/* Enables NAPI, so everything ibmveth_poll() touches must exist:
 	 * netpoll during the direct close()/open() pairs, or a direct
 	 * kick, can run it as soon as it is enabled.
@@ -1718,7 +1731,21 @@ static int ibmveth_open(struct net_device *netdev)
 	if (rc)
 		goto out_unregister_queues;
 
-	/* Each queue's first poll posts its buffers and unmasks it. */
+	/* Buffers are posted and every queue is masked: unmask now that the
+	 * handler is installed and NAPI is enabled. open() must not rely on the
+	 * first poll to do this - the kick below is best-effort and the poll
+	 * only unmasks on its success path, so a queue can be left masked with
+	 * no buffers posted, silently dropping every frame while the link
+	 * reports UP.
+	 */
+	for (i = 0; i < adapter->num_rx_queues; i++) {
+		if (ibmveth_enable_irq(adapter, i))
+			schedule_work(&adapter->work);
+	}
+
+	/* PHYP may already hold frames queued before the unmask: keep the kick
+	 * so they are drained even if no interrupt follows.
+	 */
 	for (i = 0; i < adapter->num_rx_queues; i++)
 		ibmveth_schedule_rx_queue(adapter, i);
 
