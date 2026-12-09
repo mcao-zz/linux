@@ -5509,12 +5509,17 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 {
 	struct device *dev = &adapter->vdev->dev;
 	u64 *req_value;
+	u64 rsp_value;
 	char *name;
+	u16 cap;
 
 	atomic_dec(&adapter->running_cap_crqs);
 	netdev_dbg(adapter->netdev, "Outstanding request-caps: %d\n",
 		   atomic_read(&adapter->running_cap_crqs));
-	switch (be16_to_cpu(crq->request_capability_rsp.capability)) {
+
+	cap = be16_to_cpu(crq->request_capability_rsp.capability);
+
+	switch (cap) {
 	case REQ_TX_QUEUES:
 		req_value = &adapter->req_tx_queues;
 		name = "tx";
@@ -5553,20 +5558,32 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 	case SUCCESS:
 		break;
 	case PARTIALSUCCESS:
-		dev_info(dev, "req=%lld, rsp=%ld in %s queue, retrying.\n",
-			 *req_value,
-			 (long)be64_to_cpu(crq->request_capability_rsp.number),
-			 name);
+		rsp_value = be64_to_cpu(crq->request_capability_rsp.number);
 
-		if (be16_to_cpu(crq->request_capability_rsp.capability) ==
-		    REQ_MTU) {
+		/* For REQ_MTU the answer is the largest frame the backing
+		 * device carries. Keep an in-range request it covers, otherwise
+		 * retry with that size, or fall back if it is outside
+		 * min_mtu..max_mtu.
+		 */
+		if (cap == REQ_MTU && rsp_value >= *req_value &&
+		    *req_value >= adapter->min_mtu &&
+		    *req_value <= adapter->max_mtu) {
+			netdev_dbg(adapter->netdev,
+				   "backing mtu %llu covers requested %llu\n",
+				   rsp_value, *req_value);
+			break;
+		}
+
+		dev_info(dev, "req=%llu, rsp=%llu in %s queue, retrying.\n",
+			 *req_value, rsp_value, name);
+
+		if (cap == REQ_MTU && (rsp_value < adapter->min_mtu ||
+				       rsp_value > adapter->max_mtu)) {
 			pr_err("mtu of %llu is not supported. Reverting.\n",
 			       *req_value);
-			*req_value = adapter->fallback.mtu;
-		} else {
-			*req_value =
-				be64_to_cpu(crq->request_capability_rsp.number);
+			rsp_value = adapter->fallback.mtu;
 		}
+		*req_value = rsp_value;
 
 		send_request_cap(adapter, 1);
 		return;
