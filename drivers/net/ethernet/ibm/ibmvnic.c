@@ -3264,7 +3264,7 @@ static void __ibmvnic_reset(struct work_struct *work)
 	 * or ibmvnic_open() will complete the open.
 	 */
 	need_reset = false;
-	spin_lock(&adapter->rwi_lock);
+	spin_lock_irqsave(&adapter->rwi_lock, flags);
 	if (!list_empty(&adapter->rwi_list)) {
 		if (test_and_set_bit_lock(0, &adapter->resetting)) {
 			queue_delayed_work(system_long_wq,
@@ -3274,7 +3274,7 @@ static void __ibmvnic_reset(struct work_struct *work)
 			need_reset = true;
 		}
 	}
-	spin_unlock(&adapter->rwi_lock);
+	spin_unlock_irqrestore(&adapter->rwi_lock, flags);
 
 	if (!need_reset)
 		return;
