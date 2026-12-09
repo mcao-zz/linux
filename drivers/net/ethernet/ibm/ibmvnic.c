@@ -2472,6 +2472,23 @@ static netdev_tx_t ibmvnic_xmit(struct sk_buff *skb, struct net_device *netdev)
 	else
 		tx_pool = &adapter->tx_pool[queue_num];
 
+	/* The tx buffers are sized for the mtu the pools were built at,
+	 * and a reset can lower the mtu under skbs that are already
+	 * queued or come from an upper device that was not told.
+	 */
+	if (unlikely(skb->len > tx_pool->buf_size)) {
+		dev_warn_ratelimited(dev, "tx frame of %u bytes exceeds %d byte tx buffer\n",
+				     skb->len, tx_pool->buf_size);
+		dev_kfree_skb_any(skb);
+		tx_send_failed++;
+		tx_dropped++;
+		ret = NETDEV_TX_OK;
+		lpar_rc = ibmvnic_tx_scrq_flush(adapter, tx_scrq, true);
+		if (lpar_rc != H_SUCCESS)
+			goto tx_err;
+		goto out;
+	}
+
 	bufidx = tx_pool->free_map[tx_pool->consumer_index];
 
 	if (bufidx == IBMVNIC_INVALID_MAP) {
