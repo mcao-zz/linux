@@ -794,6 +794,7 @@ struct ibmvnic_crq_queue {
 	/* Used for serialization of msgs, cur */
 	spinlock_t lock;
 	bool active;
+	u32 gen; /* bumped when the server drops the connection */
 	char name[32];
 };
 
@@ -839,6 +840,7 @@ struct ibmvnic_long_term_buff {
 	dma_addr_t addr;
 	u64 size;
 	u8 map_id;
+	u32 crq_gen; /* crq.gen of its map; older if not mapped */
 };
 
 struct ibmvnic_ltb_set {
@@ -986,6 +988,7 @@ struct ibmvnic_adapter {
 	/* Used for serialization of device commands */
 	struct mutex fw_lock;
 	int fw_done_rc;
+	bool map_timed_out; /* a REQUEST_MAP on this crq got no answer */
 
 	struct completion reset_done;
 	int reset_done_rc;
