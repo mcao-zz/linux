@@ -3720,10 +3720,12 @@ out:
 static int ibmvnic_change_mtu(struct net_device *netdev, int new_mtu)
 {
 	struct ibmvnic_adapter *adapter = netdev_priv(netdev);
+	u64 new_mtu_with_hdr = new_mtu + ETH_HLEN;
+	unsigned int old_mtu = netdev->mtu;
 	unsigned int mtu;
 	int rc;
 
-	adapter->desired.mtu = new_mtu + ETH_HLEN;
+	adapter->desired.mtu = new_mtu_with_hdr;
 
 	rc = wait_for_reset(adapter);
 
@@ -3740,6 +3742,23 @@ static int ibmvnic_change_mtu(struct net_device *netdev, int new_mtu)
 	}
 	adapter->desired.mtu = mtu + ETH_HLEN;
 
+	if (mtu == new_mtu)
+		return 0;
+
+	/* The core only notifies a change when this returns 0, so an mtu
+	 * that moved anywhere is reported as a success.
+	 */
+	if (mtu != old_mtu) {
+		netdev_warn(netdev, "backing device cannot carry mtu %d, mtu is %u\n",
+			    new_mtu, mtu);
+		return 0;
+	}
+
+	if (!rc) {
+		netdev_err(netdev, "backing device cannot carry mtu %d\n",
+			   new_mtu);
+		rc = -EINVAL;
+	}
 	return rc;
 }
 
@@ -5608,9 +5627,10 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 			    *req_value != adapter->fallback.mtu;
 
 		/* An mtu outside min_mtu..max_mtu names no size to keep or
-		 * retry with: fall back, or go on with the request. Any
-		 * other reset keeps a request the device covers and
-		 * otherwise settles on what the device carries.
+		 * retry with: fall back, or go on with the request and let
+		 * login check it against the rx buffers. A covering
+		 * PARTIALSUCCESS keeps the request. Otherwise fall back, or
+		 * settle on what the device carries.
 		 */
 		if (cap == REQ_MTU &&
 		    (rsp_value < adapter->min_mtu ||
@@ -5620,12 +5640,13 @@ static void handle_request_cap_rsp(union ibmvnic_crq *crq,
 			if (!fall_back)
 				break;
 			retry_value = adapter->fallback.mtu;
-		} else if (fall_back) {
-			pr_err("mtu of %llu is not supported. Reverting.\n",
-			       *req_value);
-			retry_value = adapter->fallback.mtu;
 		} else if (cap == REQ_MTU && rsp_value >= *req_value) {
+			netdev_dbg(adapter->netdev,
+				   "backing mtu %llu covers requested %llu\n",
+				   rsp_value, *req_value);
 			break;
+		} else if (fall_back) {
+			retry_value = adapter->fallback.mtu;
 		}
 
 		dev_info(dev, "req=%llu, rsp=%llu in %s queue, retrying.\n",
@@ -5687,8 +5708,6 @@ static int handle_login_rsp(union ibmvnic_crq *login_rsp_crq,
 		return 0;
 	}
 
-	netdev->mtu = adapter->req_mtu - ETH_HLEN;
-
 	netdev_dbg(adapter->netdev, "Login Response Buffer:\n");
 	ibmvnic_print_hex_dump(netdev, adapter->login_rsp_buf,
 			       adapter->login_rsp_buf_sz);
@@ -5725,6 +5744,23 @@ static int handle_login_rsp(union ibmvnic_crq *login_rsp_crq,
 	 * first entry.
 	 */
 	adapter->cur_rx_buf_sz = be64_to_cpu(size_array[0]);
+
+	/* The rx buffers the server set up must hold a full frame. A
+	 * REQ_MTU answer that covered more than that is believed only
+	 * as far as the buffers go.
+	 */
+	if (adapter->cur_rx_buf_sz < adapter->min_mtu) {
+		dev_err(dev, "FATAL: Login rsp rx buffer size %u below %llu\n",
+			adapter->cur_rx_buf_sz, adapter->min_mtu);
+		ibmvnic_reset(adapter, VNIC_RESET_FATAL);
+		return -EIO;
+	}
+	if (adapter->cur_rx_buf_sz < adapter->req_mtu) {
+		dev_warn(dev, "rx buffers of %u cannot carry mtu %llu\n",
+			 adapter->cur_rx_buf_sz, adapter->req_mtu - ETH_HLEN);
+		adapter->req_mtu = adapter->cur_rx_buf_sz;
+	}
+	WRITE_ONCE(netdev->mtu, adapter->req_mtu - ETH_HLEN);
 
 	num_tx_pools = be32_to_cpu(adapter->login_rsp_buf->num_txsubm_subcrqs);
 	num_rx_pools = be32_to_cpu(adapter->login_rsp_buf->num_rxadd_subcrqs);
