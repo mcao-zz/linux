@@ -116,7 +116,7 @@ static void ibmvnic_tx_scrq_clean_buffer(struct ibmvnic_adapter *adapter,
 static void free_long_term_buff(struct ibmvnic_adapter *adapter,
 				struct ibmvnic_long_term_buff *ltb);
 static void ibmvnic_disable_irqs(struct ibmvnic_adapter *adapter);
-static void flush_reset_queue(struct ibmvnic_adapter *adapter);
+static u32 flush_reset_queue(struct ibmvnic_adapter *adapter);
 static void print_subcrq_error(struct device *dev, int rc, const char *func);
 
 struct ibmvnic_stat {
@@ -1557,6 +1557,7 @@ static int ibmvnic_login(struct net_device *netdev)
 	struct ibmvnic_adapter *adapter = netdev_priv(netdev);
 	int retry_count = 0;
 	int retries = 10;
+	u32 change_seq;
 	bool retry;
 	int rc;
 
@@ -1666,7 +1667,9 @@ partial_reset:
 				 * resetting.
 				 */
 				spin_lock_irqsave(&adapter->rwi_lock, flags);
-				flush_reset_queue(adapter);
+				change_seq = flush_reset_queue(adapter);
+				if (change_seq)
+					adapter->change_done = change_seq;
 				spin_unlock_irqrestore(&adapter->rwi_lock,
 						       flags);
 
@@ -3176,6 +3179,8 @@ static struct ibmvnic_rwi *get_next_rwi(struct ibmvnic_adapter *adapter)
 		rwi = list_first_entry(&adapter->rwi_list, struct ibmvnic_rwi,
 				       list);
 		list_del(&rwi->list);
+		if (rwi->change_seq)
+			adapter->change_done = rwi->change_seq;
 	} else {
 		rwi = NULL;
 	}
@@ -3261,6 +3266,7 @@ static void __ibmvnic_reset(struct work_struct *work)
 	struct ibmvnic_rwi *tmprwi;
 	bool saved_state = false;
 	struct ibmvnic_rwi *rwi;
+	bool removing = false;
 	unsigned long flags;
 	struct device *dev;
 	bool need_reset;
@@ -3342,6 +3348,7 @@ static void __ibmvnic_reset(struct work_struct *work)
 			spin_unlock_irqrestore(&adapter->state_lock, flags);
 			kfree(rwi);
 			rc = EBUSY;
+			removing = true;
 			break;
 		}
 
@@ -3398,6 +3405,22 @@ static void __ibmvnic_reset(struct work_struct *work)
 		} else {
 			rc = do_reset(adapter, rwi, reset_state);
 		}
+
+		/* Answer as soon as the waiter's reset went through, so that a
+		 * reset taken next that needs rtnl does not wait on the
+		 * waiter. A failed one is retried below and answered after
+		 * the loop.
+		 */
+		if (!rc) {
+			spin_lock_irqsave(&adapter->rwi_lock, flags);
+			if (adapter->wait_for_reset &&
+			    adapter->change_done == adapter->change_seq) {
+				adapter->wait_for_reset = false;
+				adapter->reset_done_rc = 0;
+				complete(&adapter->reset_done);
+			}
+			spin_unlock_irqrestore(&adapter->rwi_lock, flags);
+		}
 		tmprwi = rwi;
 		adapter->last_reset_time = jiffies;
 
@@ -3426,10 +3449,17 @@ static void __ibmvnic_reset(struct work_struct *work)
 			adapter->force_reset_recovery = true;
 	}
 
-	if (adapter->wait_for_reset) {
+	/* A waiter not answered above gets the result of the last retry,
+	 * or is released because the adapter is going away.
+	 */
+	spin_lock_irqsave(&adapter->rwi_lock, flags);
+	if (adapter->wait_for_reset &&
+	    (removing || adapter->change_done == adapter->change_seq)) {
+		adapter->wait_for_reset = false;
 		adapter->reset_done_rc = rc;
 		complete(&adapter->reset_done);
 	}
+	spin_unlock_irqrestore(&adapter->rwi_lock, flags);
 
 	clear_bit_unlock(0, &adapter->resetting);
 
@@ -3449,16 +3479,19 @@ static void __ibmvnic_delayed_reset(struct work_struct *work)
 	__ibmvnic_reset(&adapter->ibmvnic_reset);
 }
 
-static void flush_reset_queue(struct ibmvnic_adapter *adapter)
+/* Returns the last CHANGE_PARAM flushed, or 0 */
+static u32 flush_reset_queue(struct ibmvnic_adapter *adapter)
 {
-	struct list_head *entry, *tmp_entry;
+	struct ibmvnic_rwi *rwi, *tmp;
+	u32 change_seq = 0;
 
-	if (!list_empty(&adapter->rwi_list)) {
-		list_for_each_safe(entry, tmp_entry, &adapter->rwi_list) {
-			list_del(entry);
-			kfree(list_entry(entry, struct ibmvnic_rwi, list));
-		}
+	list_for_each_entry_safe(rwi, tmp, &adapter->rwi_list, list) {
+		if (rwi->change_seq)
+			change_seq = rwi->change_seq;
+		list_del(&rwi->list);
+		kfree(rwi);
 	}
+	return change_seq;
 }
 
 static int ibmvnic_reset(struct ibmvnic_adapter *adapter,
@@ -3502,8 +3535,17 @@ static int ibmvnic_reset(struct ibmvnic_adapter *adapter,
 	 * flush reset queue and process this reset
 	 */
 	if (adapter->force_reset_recovery)
-		flush_reset_queue(adapter);
+		rwi->change_seq = flush_reset_queue(adapter);
 
+	/* Set with the queueing: the waiter is answered once a run has
+	 * taken this request or a reset that flushed it, or on removal.
+	 */
+	if (reason == VNIC_RESET_CHANGE_PARAM) {
+		if (!++adapter->change_seq)
+			adapter->change_seq = 1;
+		rwi->change_seq = adapter->change_seq;
+		adapter->wait_for_reset = true;
+	}
 	rwi->reset_reason = reason;
 	list_add_tail(&rwi->list, &adapter->rwi_list);
 	netdev_dbg(adapter->netdev, "Scheduling reset (reason %s)\n",
@@ -3680,6 +3722,7 @@ restart_poll:
 
 static int wait_for_reset(struct ibmvnic_adapter *adapter)
 {
+	unsigned long flags;
 	int rc, ret;
 
 	adapter->fallback.mtu = adapter->req_mtu;
@@ -3689,7 +3732,6 @@ static int wait_for_reset(struct ibmvnic_adapter *adapter)
 	adapter->fallback.tx_entries = adapter->req_tx_entries_per_subcrq;
 
 	reinit_completion(&adapter->reset_done);
-	adapter->wait_for_reset = true;
 	rc = ibmvnic_reset(adapter, VNIC_RESET_CHANGE_PARAM);
 
 	if (rc) {
@@ -3712,7 +3754,6 @@ static int wait_for_reset(struct ibmvnic_adapter *adapter)
 		adapter->desired.tx_entries = adapter->fallback.tx_entries;
 
 		reinit_completion(&adapter->reset_done);
-		adapter->wait_for_reset = true;
 		rc = ibmvnic_reset(adapter, VNIC_RESET_CHANGE_PARAM);
 		if (rc) {
 			ret = rc;
@@ -3726,7 +3767,9 @@ static int wait_for_reset(struct ibmvnic_adapter *adapter)
 		}
 	}
 out:
+	spin_lock_irqsave(&adapter->rwi_lock, flags);
 	adapter->wait_for_reset = false;
+	spin_unlock_irqrestore(&adapter->rwi_lock, flags);
 
 	return ret;
 }
