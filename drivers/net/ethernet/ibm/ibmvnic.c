@@ -3260,6 +3260,7 @@ static void __ibmvnic_reset(struct work_struct *work)
 	struct ibmvnic_rwi *tmprwi;
 	bool saved_state = false;
 	struct ibmvnic_rwi *rwi;
+	bool removing = false;
 	unsigned long flags;
 	struct device *dev;
 	bool need_reset;
@@ -3341,6 +3342,7 @@ static void __ibmvnic_reset(struct work_struct *work)
 			spin_unlock_irqrestore(&adapter->state_lock, flags);
 			kfree(rwi);
 			rc = EBUSY;
+			removing = true;
 			break;
 		}
 
@@ -3425,10 +3427,17 @@ static void __ibmvnic_reset(struct work_struct *work)
 			adapter->force_reset_recovery = true;
 	}
 
-	if (adapter->wait_for_reset) {
+	/* A CHANGE_PARAM queued after this run took its last reset is still
+	 * on the list, so a later run, which takes it or the reset that
+	 * flushed it, answers the waiter.
+	 */
+	spin_lock_irqsave(&adapter->rwi_lock, flags);
+	if (adapter->wait_for_reset &&
+	    (removing || list_empty(&adapter->rwi_list))) {
 		adapter->reset_done_rc = rc;
 		complete(&adapter->reset_done);
 	}
+	spin_unlock_irqrestore(&adapter->rwi_lock, flags);
 
 	clear_bit_unlock(0, &adapter->resetting);
 
@@ -3505,6 +3514,11 @@ static int ibmvnic_reset(struct ibmvnic_adapter *adapter,
 
 	rwi->reset_reason = reason;
 	list_add_tail(&rwi->list, &adapter->rwi_list);
+	/* Set with the queueing, so a run ending in between cannot take
+	 * the waiter's reset as done.
+	 */
+	if (reason == VNIC_RESET_CHANGE_PARAM)
+		adapter->wait_for_reset = true;
 	netdev_dbg(adapter->netdev, "Scheduling reset (reason %s)\n",
 		   reset_reason_to_string(reason));
 	queue_work(system_dfl_long_wq, &adapter->ibmvnic_reset);
@@ -3688,7 +3702,6 @@ static int wait_for_reset(struct ibmvnic_adapter *adapter)
 	adapter->fallback.tx_entries = adapter->req_tx_entries_per_subcrq;
 
 	reinit_completion(&adapter->reset_done);
-	adapter->wait_for_reset = true;
 	rc = ibmvnic_reset(adapter, VNIC_RESET_CHANGE_PARAM);
 
 	if (rc) {
@@ -3711,7 +3724,6 @@ static int wait_for_reset(struct ibmvnic_adapter *adapter)
 		adapter->desired.tx_entries = adapter->fallback.tx_entries;
 
 		reinit_completion(&adapter->reset_done);
-		adapter->wait_for_reset = true;
 		rc = ibmvnic_reset(adapter, VNIC_RESET_CHANGE_PARAM);
 		if (rc) {
 			ret = rc;
