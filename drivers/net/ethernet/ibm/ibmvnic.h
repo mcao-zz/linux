@@ -912,6 +912,7 @@ enum ibmvnic_reset_reason {VNIC_RESET_FAILOVER = 1,
 
 struct ibmvnic_rwi {
 	enum ibmvnic_reset_reason reset_reason;
+	u32 change_seq;	/* CHANGE_PARAM this reset carries out, or 0 */
 	struct list_head list;
 };
 
@@ -993,6 +994,8 @@ struct ibmvnic_adapter {
 	struct completion reset_done;
 	int reset_done_rc;
 	bool wait_for_reset;
+	u32 change_seq;		/* last CHANGE_PARAM queued */
+	u32 change_done;	/* last CHANGE_PARAM a reset run took */
 
 	/* CPU hotplug instances for online & dead */
 	struct hlist_node node;
